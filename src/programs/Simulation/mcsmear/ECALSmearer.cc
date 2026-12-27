@@ -131,6 +131,23 @@ ecal_config_t::ecal_config_t(const std::shared_ptr<const JEvent>& event, const D
 
 
 //-----------
+// ECALPulseTimeSigma
+//-----------
+// Time spread (ns) of one crystal pulse by its height above pedestal in ADC counts. Measured on real data of 2025-01 from pairs of
+// blocks of one shower; the last point from the largest block of a shower. Straight lines in log-log between the points, constant
+// above, at most 1.5 times the first point below.
+static double ECALPulseTimeSigma(double counts) {
+  static const int n = 8;
+  static const double x[n] = {14., 25., 44., 80., 141., 257., 455., 1100.};
+  static const double y[n] = {0.913, 0.611, 0.384, 0.280, 0.225, 0.180, 0.161, 0.160};
+  if (counts >= x[n-1]) return y[n-1];
+  int i = 0;
+  while (i < n-2 && counts > x[i+1]) i++;
+  double lx = log(std::max(counts, 1.)/x[i])/log(x[i+1]/x[i]);
+  return std::min(y[i]*pow(y[i+1]/y[i], lx), 1.5*y[0]);
+}
+
+//-----------
 // SmearEvent
 //-----------
 void ECALSmearer::SmearEvent(hddm_s::HDDM *record){
@@ -173,7 +190,10 @@ void ECALSmearer::SmearEvent(hddm_s::HDDM *record){
 	if(sig_res > 0) 
 	  E *= (1. + gDRandom.SampleGaussian(sig_res));
 	
-	t += gDRandom.SampleGaussian(ecal_config->ECAL_TSIGMA);	
+	// Time spread by the height of the pulse, same conversion as for the threshold below
+	double GeV_per_count = ecal_config->ADC_EN_SCALE*ecal_config->INT_OVER_PEAK*en_scale_cor*ecal_config->GAINS.at(chan);
+	double tsigma = (GeV_per_count > 0) ? ECALPulseTimeSigma(E/GeV_per_count) : ecal_config->ECAL_TSIGMA;
+	t += gDRandom.SampleGaussian(tsigma);	
       }
       
       
