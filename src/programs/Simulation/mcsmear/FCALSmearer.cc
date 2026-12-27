@@ -1,3 +1,4 @@
+#include <TRandom2.h>
 #include "FCALSmearer.h"
 
 //-----------
@@ -210,6 +211,34 @@ fcal_config_t::fcal_config_t(const std::shared_ptr<const JEvent>& event, const D
                   
 }
 	
+// Random numbers of the added pulses. A generator of its own, so that every other smeared quantity keeps its random numbers;
+// seeded from the state of gDRandom at the start of the event, which is stored with the event.
+static TRandom2 FCALExtraPulseRandom(UInt_t salt) {
+  UInt_t a, b, c;
+  gDRandom.GetSeeds(a, b, c);
+  return TRandom2((a ^ (b*2654435761u) ^ (c*40503u) ^ salt) | 1u);
+}
+
+//-----------
+// FCALStepAhead
+//-----------
+// A small step ahead of a large pulse is recorded as a pulse of its own. Share, time before the pulse (ns) and fraction of its
+// energy (16, 50, 84% points) by the energy of the pulse, measured on real data of 2025-01. Returns false when there is no step.
+static bool FCALStepAhead(double E, TRandom2 &rnd, double &dt, double &fraction) {
+  static const int n = 5;
+  static const double Emin[n] = {0.2, 0.3, 0.6, 1., 2.};
+  static const double share[n] = {0.190, 0.249, 0.127, 0.011, 0.};
+  static const double time[n][3] = {{-9.3, -8.5, -7.7}, {-10.3, -9.4, -8.5}, {-11.1, -10.2, -9.4}, {-11.4, -10.6, -9.5}, {0., 0., 0.}};
+  static const double frac[n][3] = {{0.099, 0.122, 0.152}, {0.065, 0.096, 0.121}, {0.041, 0.052, 0.075}, {0.032, 0.042, 0.056}, {0., 0., 0.}};
+  int i = n - 1;
+  while (i >= 0 && E < Emin[i]) i--;
+  if (i < 0 || rnd.Rndm() >= share[i]) return false;
+  double u = rnd.Gaus(), v = rnd.Gaus();
+  dt = time[i][1] + u*(u < 0 ? time[i][1] - time[i][0] : time[i][2] - time[i][1]);
+  fraction = frac[i][1] + v*(v < 0 ? frac[i][1] - frac[i][0] : frac[i][2] - frac[i][1]);
+  return fraction > 0;
+}
+
 //-----------
 // SmearEvent
 //-----------
@@ -230,6 +259,7 @@ void FCALSmearer::SmearEvent(hddm_s::HDDM *record)
    //if (!fcalGeom)
    //   fcalGeom = new DFCALGeometry();
 
+   TRandom2 extra = FCALExtraPulseRandom(0x5E72u);
    hddm_s::FcalBlockList blocks = record->getFcalBlocks();
    hddm_s::FcalBlockList::iterator iter;
    for (iter = blocks.begin(); iter != blocks.end(); ++iter) {
@@ -316,6 +346,12 @@ void FCALSmearer::SmearEvent(hddm_s::HDDM *record)
          // Scale threshold by gains
 	 // Scale range by gains
 	 if (E >= Ethreshold){
+	   double dt_step, f_step;
+	   if (config->SMEAR_HITS && FCALStepAhead(E, extra, dt_step, f_step)) {
+	     hddm_s::FcalHitList step = iter->addFcalHits();
+	     step().setE(E*f_step);
+	     step().setT(t + dt_step);
+	   }
 	   hddm_s::FcalHitList hits = iter->addFcalHits();
 	   hits().setE(E);
 	   hits().setT(t);

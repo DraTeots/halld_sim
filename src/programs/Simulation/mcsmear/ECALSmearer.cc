@@ -1,4 +1,5 @@
 
+#include <TRandom2.h>
 #include "ECALSmearer.h"
 #include "DANA/DEvent.h"
 
@@ -130,11 +131,40 @@ ecal_config_t::ecal_config_t(const std::shared_ptr<const JEvent>& event, const D
 
 
 
+// Random numbers of the added pulses. A generator of its own, so that every other smeared quantity keeps its random numbers;
+// seeded from the state of gDRandom at the start of the event, which is stored with the event.
+static TRandom2 ECALExtraPulseRandom(UInt_t salt) {
+  UInt_t a, b, c;
+  gDRandom.GetSeeds(a, b, c);
+  return TRandom2((a ^ (b*2654435761u) ^ (c*40503u) ^ salt) | 1u);
+}
+
+//-----------
+// ECALStepAhead
+//-----------
+// A small step ahead of a large pulse is recorded as a pulse of its own. Share, time before the pulse (ns) and fraction of its
+// energy (16, 50, 84% points) by the energy of the pulse, measured on real data of 2025-01. Returns false when there is no step.
+static bool ECALStepAhead(double E, TRandom2 &rnd, double &dt, double &fraction) {
+  static const int n = 5;
+  static const double Emin[n] = {0.3, 0.6, 1., 2., 4.};
+  static const double share[n] = {0.009, 0.031, 0.091, 0.192, 0.032};
+  static const double time[n][3] = {{-6.3, -5.7, -5.0}, {-6.7, -6.1, -5.3}, {-7.1, -6.5, -5.8}, {-7.5, -6.9, -6.2}, {-8.2, -7.4, -6.5}};
+  static const double frac[n][3] = {{0.049, 0.062, 0.080}, {0.034, 0.043, 0.052}, {0.022, 0.028, 0.036}, {0.019, 0.026, 0.030}, {0.003, 0.020, 0.027}};
+  int i = n - 1;
+  while (i >= 0 && E < Emin[i]) i--;
+  if (i < 0 || rnd.Rndm() >= share[i]) return false;
+  double u = rnd.Gaus(), v = rnd.Gaus();
+  dt = time[i][1] + u*(u < 0 ? time[i][1] - time[i][0] : time[i][2] - time[i][1]);
+  fraction = frac[i][1] + v*(v < 0 ? frac[i][1] - frac[i][0] : frac[i][2] - frac[i][1]);
+  return fraction > 0;
+}
+
 //-----------
 // SmearEvent
 //-----------
 void ECALSmearer::SmearEvent(hddm_s::HDDM *record){
 
+  TRandom2 extra = ECALExtraPulseRandom(0x5E71u);
   hddm_s::EcalBlockList blocks = record->getEcalBlocks();   
   hddm_s::EcalBlockList::iterator iter;
   for (iter = blocks.begin(); iter != blocks.end(); ++iter) {
@@ -195,6 +225,12 @@ void ECALSmearer::SmearEvent(hddm_s::HDDM *record){
 
       // Check the energy threshold. Do not produce hits if the baseline is above the threshold. 
       if ((E > threshold) && (baseline_shift > 0)) {    // Check block threshold and baseline
+	double dt_step, f_step;
+	if (config->SMEAR_HITS && ECALStepAhead(E, extra, dt_step, f_step)) {
+	  hddm_s::EcalHitList step = iter->addEcalHits();
+	  step().setE(E*f_step);
+	  step().setT(t + dt_step);
+	}
 	hddm_s::EcalHitList hits = iter->addEcalHits();
 	hits().setE(E);
 	hits().setT(t);
