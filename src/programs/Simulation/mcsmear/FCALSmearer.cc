@@ -211,6 +211,23 @@ fcal_config_t::fcal_config_t(const std::shared_ptr<const JEvent>& event, const D
 }
 	
 //-----------
+// FCALPulseTimeSigma
+//-----------
+// Time spread (ns) of one lead glass pulse by its height above pedestal in ADC counts. Measured on real data of 2025-01 from pairs of
+// blocks of one shower; the last point from the largest block of a shower. Straight lines in log-log between the points, constant
+// above, at most 1.5 times the first point below.
+static double FCALPulseTimeSigma(double counts) {
+  static const int n = 8;
+  static const double x[n] = {26., 47., 82., 154., 272., 492., 849., 2000.};
+  static const double y[n] = {1.703, 0.957, 0.739, 0.608, 0.519, 0.466, 0.483, 0.300};
+  if (counts >= x[n-1]) return y[n-1];
+  int i = 0;
+  while (i < n-2 && counts > x[i+1]) i++;
+  double lx = log(std::max(counts, 1.)/x[i])/log(x[i+1]/x[i]);
+  return std::min(y[i]*pow(y[i+1]/y[i], lx), 1.5*y[0]);
+}
+
+//-----------
 // SmearEvent
 //-----------
 void FCALSmearer::SmearEvent(hddm_s::HDDM *record)
@@ -299,7 +316,7 @@ void FCALSmearer::SmearEvent(hddm_s::HDDM *record)
          + fcal_config->FCAL_TIME_C*pow(adcCounts,fcal_config->FCAL_TIME_D) + fcal_config->FCAL_TIME_E;
     	}
     	else {
-      	  tSigma = fcal_config->FCAL_TSIGMA;
+      	  tSigma = (adcCounts > 0) ? FCALPulseTimeSigma(adcCounts) : fcal_config->FCAL_TSIGMA;
     	}
     	t += gDRandom.SampleGaussian(tSigma);   
 	   
