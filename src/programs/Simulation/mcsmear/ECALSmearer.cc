@@ -1,4 +1,5 @@
 
+#include <TRandom2.h>
 #include "ECALSmearer.h"
 #include "DANA/DEvent.h"
 
@@ -130,6 +131,32 @@ ecal_config_t::ecal_config_t(const std::shared_ptr<const JEvent>& event, const D
 
 
 
+// Random numbers of the added pulses. A generator of its own, so that every other smeared quantity keeps its random numbers;
+// seeded from the state of gDRandom at the start of the event, which is stored with the event.
+static TRandom2 ECALExtraPulseRandom(UInt_t salt) {
+  UInt_t a, b, c;
+  gDRandom.GetSeeds(a, b, c);
+  return TRandom2((a ^ (b*2654435761u) ^ (c*40503u) ^ salt) | 1u);
+}
+
+//-----------
+// ECALEcho
+//-----------
+// A large pulse in the outer crystals comes back 181 ns later with 2.3% of its energy; the inner 20 x 20 crystals do not show it.
+// Share of pulses with a recorded echo by the energy of the pulse, measured on real data of 2025-01. Returns false for no echo.
+static bool ECALEcho(int row, int column, double E, TRandom2 &rnd, double &dt, double &fraction) {
+  if (row >= 10 && row <= 29 && column >= 10 && column <= 29) return false;
+  static const int n = 6;
+  static const double Emin[n] = {0.6, 1., 1.5, 2., 3., 5.};
+  static const double share[n] = {0.17, 0.82, 0.95, 0.68, 0.61, 0.52};
+  int i = n - 1;
+  while (i >= 0 && E < Emin[i]) i--;
+  if (i < 0 || rnd.Rndm() >= share[i]) return false;
+  dt = rnd.Gaus(181., 1.);
+  fraction = rnd.Gaus(0.0229, 0.0045);
+  return fraction > 0;
+}
+
 //-----------
 // ECALPulseTimeSigma
 //-----------
@@ -152,6 +179,7 @@ static double ECALPulseTimeSigma(double counts) {
 //-----------
 void ECALSmearer::SmearEvent(hddm_s::HDDM *record){
 
+  TRandom2 extra = ECALExtraPulseRandom(0xEC47u);
   hddm_s::EcalBlockList blocks = record->getEcalBlocks();   
   hddm_s::EcalBlockList::iterator iter;
   for (iter = blocks.begin(); iter != blocks.end(); ++iter) {
@@ -218,6 +246,12 @@ void ECALSmearer::SmearEvent(hddm_s::HDDM *record){
 	hddm_s::EcalHitList hits = iter->addEcalHits();
 	hits().setE(E);
 	hits().setT(t);
+	double dt_echo, f_echo;
+	if (config->SMEAR_HITS && ECALEcho(row, column, E, extra, dt_echo, f_echo)) {
+	  hddm_s::EcalHitList echo = iter->addEcalHits();
+	  echo().setE(E*f_echo);
+	  echo().setT(t + dt_echo);
+	}
 	
       }
     }
