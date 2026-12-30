@@ -38,6 +38,11 @@ class ecal_config_t
         vector<double> BAD_BLOCKS;
 
         double PED_SIGMA = 0;
+
+	// Crystal blocks of a real run, by channel; empty without the table (parameter ECAL:MC_BLOCK_TABLE)
+	vector<double> BLOCK_DELAY;      // cable and channel delay (ns)
+	vector<double> BLOCK_PEDESTAL;   // mean pedestal (ADC counts)
+	vector<double> BLOCK_MEV;        // energy per count of pulse height (MeV)
   
 };
 

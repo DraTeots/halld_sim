@@ -1,6 +1,8 @@
 
+#include <TRandom2.h>
 #include "ECALSmearer.h"
 #include "DANA/DEvent.h"
+#include <fstream>
 
 
 //-----------
@@ -125,6 +127,30 @@ ecal_config_t::ecal_config_t(const std::shared_ptr<const JEvent>& event, const D
 	    BAD_BLOCKS.push_back(ecal_bad_blocks_ch[ch]);
 	  }
 	}	
+
+	// Lines of the table: row*60+column, delay (ns), pedestal (counts), energy per count (MeV)
+	string block_table = "";
+	event->GetJApplication()->SetDefaultParameter("ECAL:MC_BLOCK_TABLE", block_table, "table of the crystal blocks of a real run");
+	if (block_table != "") {
+	  ifstream table(block_table.c_str());
+	  BLOCK_DELAY.assign(max_chan, 0.);
+	  BLOCK_PEDESTAL.assign(max_chan, 0.);
+	  BLOCK_MEV.assign(max_chan, 0.);
+	  int key, lines = 0;
+	  double delay, pedestal, mev;
+	  while (table >> key >> delay >> pedestal >> mev) {
+	    int ch = ecalGeom->channel(key/60, key%60);
+	    BLOCK_DELAY.at(ch) = delay;
+	    BLOCK_PEDESTAL.at(ch) = pedestal;
+	    BLOCK_MEV.at(ch) = mev;
+	    lines++;
+	  }
+	  if (lines != 1600) {
+	    jerr << "ECAL:MC_BLOCK_TABLE " << block_table << " holds " << lines << " blocks, expected 1600" << endl;
+	    exit(-1);
+	  }
+	  jout << "ECAL:MC_BLOCK_TABLE " << block_table << " read, " << lines << " blocks" << endl;
+	}
 	
 }
 
@@ -133,13 +159,13 @@ ecal_config_t::ecal_config_t(const std::shared_ptr<const JEvent>& event, const D
 //-----------
 // ECALPulseTimeSigma
 //-----------
-// Time spread (ns) of one crystal pulse by its height above pedestal in ADC counts. Measured on real data of 2025-01 from pairs of
-// blocks of one shower; the last point from the largest block of a shower. Straight lines in log-log between the points, constant
-// above, at most 1.5 times the first point below.
+// Time spread (ns) of one crystal pulse by its height above pedestal in ADC counts, without the shift of the sampling clock (below).
+// Measured on real data of 2025-01 from pairs of blocks of one shower with that shift taken off; the last point from the largest block
+// of a shower. Straight lines in log-log between the points, constant above, at most 1.5 times the first point below.
 static double ECALPulseTimeSigma(double counts) {
   static const int n = 8;
   static const double x[n] = {14., 25., 44., 80., 141., 257., 455., 1100.};
-  static const double y[n] = {0.913, 0.611, 0.384, 0.280, 0.225, 0.180, 0.161, 0.160};
+  static const double y[n] = {0.807, 0.529, 0.330, 0.235, 0.170, 0.110, 0.077, 0.030};
   if (counts >= x[n-1]) return y[n-1];
   int i = 0;
   while (i < n-2 && counts > x[i+1]) i++;
@@ -148,9 +174,38 @@ static double ECALPulseTimeSigma(double counts) {
 }
 
 //-----------
+// ECALClockShift
+//-----------
+// The converter samples a crystal pulse every 4 ns; the time found at half height is shifted (ns) by the place of the pulse between two
+// samples. Measured on real data of 2025-01, the same curve in 49 runs and at every height. Points at 0.0625 + 0.125*i ns.
+static double ECALClockShift(double phase) {
+  static const int n = 32;
+  static const double y[n] = {
+    0.1545, 0.2045, 0.2383, 0.2546, 0.2571, 0.2529, 0.2338, 0.2107,
+    0.1794, 0.1456, 0.1072, 0.0683, 0.0306, -0.0054, -0.0285, -0.0550,
+    -0.0813, -0.1088, -0.1382, -0.1611, -0.1830, -0.2019, -0.2145, -0.2234,
+    -0.2244, -0.2164, -0.1981, -0.1720, -0.1309, -0.0766, -0.0055, 0.0880};
+  double x = (phase/4. - floor(phase/4.))*n - 0.5;
+  int i = (int)floor(x);
+  double f = x - i;
+  return (1. - f)*y[(i + n) % n] + f*y[(i + 1) % n];
+}
+
+// Random numbers of a generator of its own, so that every other smeared quantity keeps its random numbers; seeded from the state of
+// gDRandom at the start of the event, which is stored with the event.
+static TRandom2 ECALEventRandom(UInt_t salt) {
+  UInt_t a, b, c;
+  gDRandom.GetSeeds(a, b, c);
+  return TRandom2((a ^ (b*2654435761u) ^ (c*40503u) ^ salt) | 1u);
+}
+
+//-----------
 // SmearEvent
 //-----------
 void ECALSmearer::SmearEvent(hddm_s::HDDM *record){
+
+  // Place of the event in the 4 ns clock: even, one number for all blocks
+  double event_phase = 4.*ECALEventRandom(0xC10Cu).Rndm();
 
   hddm_s::EcalBlockList blocks = record->getEcalBlocks();   
   hddm_s::EcalBlockList::iterator iter;
@@ -193,7 +248,8 @@ void ECALSmearer::SmearEvent(hddm_s::HDDM *record){
 	// Time spread by the height of the pulse, same conversion as for the threshold below
 	double GeV_per_count = ecal_config->ADC_EN_SCALE*ecal_config->INT_OVER_PEAK*en_scale_cor*ecal_config->GAINS.at(chan);
 	double tsigma = (GeV_per_count > 0) ? ECALPulseTimeSigma(E/GeV_per_count) : ecal_config->ECAL_TSIGMA;
-	t += gDRandom.SampleGaussian(tsigma);	
+	double shift = ecal_config->BLOCK_DELAY.empty() ? 0. : ECALClockShift(t + ecal_config->BLOCK_DELAY.at(chan) + event_phase);
+	t += gDRandom.SampleGaussian(tsigma) + shift;
       }
       
       
