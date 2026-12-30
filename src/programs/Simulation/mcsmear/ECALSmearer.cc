@@ -1,5 +1,6 @@
 
 #include "ECALSmearer.h"
+#include "aa_sim2data.h"
 #include "DANA/DEvent.h"
 
 
@@ -154,6 +155,17 @@ void ECALSmearer::SmearEvent(hddm_s::HDDM *record){
 
   hddm_s::EcalBlockList blocks = record->getEcalBlocks();   
   hddm_s::EcalBlockList::iterator iter;
+  // All-AI AA-D-207: factor per crystal from the simulated energies of the event
+  std::map<long, double> aaFactor;
+  if (aa_s2d::on()) {
+    std::map<long, double> aaE;
+    for (iter = blocks.begin(); iter != blocks.end(); ++iter) {
+      hddm_s::EcalTruthHitList thits = iter->getEcalTruthHits();
+      for (hddm_s::EcalTruthHitList::iterator titer = thits.begin(); titer != thits.end(); ++titer)
+        aaE[iter->getRow() * 1000L + iter->getColumn()] += titer->getE() * ecal_config->ECAL_EN_SCALE;
+    }
+    aa_s2d::factors(aaE, aa_s2d::ecal(), aaFactor);
+  }
   for (iter = blocks.begin(); iter != blocks.end(); ++iter) {
     iter->deleteEcalHits();
     hddm_s::EcalTruthHitList thits = iter->getEcalTruthHits();   
@@ -172,6 +184,7 @@ void ECALSmearer::SmearEvent(hddm_s::HDDM *record){
       double en_scale_cor = ecal_config->ECAL_EN_SCALE;
       
       E *= en_scale_cor;
+      if (aa_s2d::on()) { std::map<long, double>::iterator aaIt = aaFactor.find(row * 1000L + column); if (aaIt != aaFactor.end()) E *= aaIt->second; }
       
       if(config->SMEAR_HITS) {
 	
@@ -197,6 +210,7 @@ void ECALSmearer::SmearEvent(hddm_s::HDDM *record){
       }
       
       
+      if (aa_s2d::on()) t += aa_s2d::tshift(aa_s2d::ecal(), E);
       // A.S.  Calculate energy threshold
       int bad_block           =   ecal_config->BAD_BLOCKS.at(chan);
       double adc_threshold    =   ecal_config->ECAL_ADC_THRESHOLD;

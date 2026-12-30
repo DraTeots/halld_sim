@@ -1,4 +1,5 @@
 #include "FCALSmearer.h"
+#include "aa_sim2data.h"
 
 //-----------
 // fcal_config_t  (constructor)
@@ -232,6 +233,25 @@ void FCALSmearer::SmearEvent(hddm_s::HDDM *record)
 
    hddm_s::FcalBlockList blocks = record->getFcalBlocks();
    hddm_s::FcalBlockList::iterator iter;
+   // All-AI AA-D-207: factor per block from the simulated energies of the event (lead glass only, not the insert)
+   std::map<long, double> aaFactor;
+   if (aa_s2d::on()) {
+      std::map<long, double> aaE;
+      for (iter = blocks.begin(); iter != blocks.end(); ++iter) {
+         int row = iter->getRow(), column = iter->getColumn();
+         if (!fcalGeom->isBlockActive(row, column) || !(row < DFCALGeometry::kBlocksTall && column < DFCALGeometry::kBlocksWide)) continue;
+         hddm_s::FcalTruthHitList thits = iter->getFcalTruthHits();
+         for (hddm_s::FcalTruthHitList::iterator titer = thits.begin(); titer != thits.end(); ++titer) {
+            double E = titer->getE();
+            if (fcal_config->FCAL_ADD_LIGHTGUIDE_HITS) {
+               hddm_s::FcalTruthLightGuideList lghits = titer->getFcalTruthLightGuides();
+               for (hddm_s::FcalTruthLightGuideList::iterator lgiter = lghits.begin(); lgiter != lghits.end(); lgiter++) E += lgiter->getDE() * fcal_config->FCAL_LIGHTGUIDE_SCALE_FACTOR;
+            }
+            aaE[row * 1000L + column] += E * fcal_config->FCAL_MC_ESCALE;
+         }
+      }
+      aa_s2d::factors(aaE, aa_s2d::fcal(), aaFactor);
+   }
    for (iter = blocks.begin(); iter != blocks.end(); ++iter) {
       iter->deleteFcalHits();
       hddm_s::FcalTruthHitList thits = iter->getFcalTruthHits();
@@ -282,6 +302,7 @@ void FCALSmearer::SmearEvent(hddm_s::HDDM *record)
 	   }
 	   // Apply constant scale factor to MC energy. 06/22/2016 A. Subedi
 	   E *= fcal_config->FCAL_MC_ESCALE;
+	   if (aa_s2d::on()) { std::map<long, double>::iterator aaIt = aaFactor.find(row * 1000L + column); if (aaIt != aaFactor.end()) E *= aaIt->second; }
 	   adcCounts += E/(FCAL_gain*integral_peak*MeV_FADC);
 	 }
 	 else { // deal with insert
@@ -309,6 +330,7 @@ void FCALSmearer::SmearEvent(hddm_s::HDDM *record)
 	   E *= (1.0 + gDRandom.SampleGaussian(sigma));
 	 }
 	 	 
+	 if (aa_s2d::on() && row < DFCALGeometry::kBlocksTall && column < DFCALGeometry::kBlocksWide) t += aa_s2d::tshift(aa_s2d::fcal(), E);
 	 if (E > Erange)
 	   E = Erange;
          
