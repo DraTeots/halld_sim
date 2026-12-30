@@ -151,6 +151,9 @@ ecal_config_t::ecal_config_t(const std::shared_ptr<const JEvent>& event, const D
 	  }
 	  jout << "ECAL:MC_BLOCK_TABLE " << block_table << " read, " << lines << " blocks" << endl;
 	}
+	// The table serves the clock shift and the readout threshold. This switch takes out the shift alone, for a reconstruction that corrects it in real data
+	event->GetJApplication()->SetDefaultParameter("ECAL:MC_CLOCK_SHIFT", CLOCK_SHIFT, "shift of the crystal hit time by its place in the 4 ns sample, 0 = off");
+	if (block_table != "") jout << "ECAL:MC_CLOCK_SHIFT " << CLOCK_SHIFT << endl;
 	
 }
 
@@ -248,7 +251,7 @@ void ECALSmearer::SmearEvent(hddm_s::HDDM *record){
 	// Time spread by the height of the pulse, same conversion as for the threshold below
 	double GeV_per_count = ecal_config->ADC_EN_SCALE*ecal_config->INT_OVER_PEAK*en_scale_cor*ecal_config->GAINS.at(chan);
 	double tsigma = (GeV_per_count > 0) ? ECALPulseTimeSigma(E/GeV_per_count) : ecal_config->ECAL_TSIGMA;
-	double shift = ecal_config->BLOCK_DELAY.empty() ? 0. : ECALClockShift(t + ecal_config->BLOCK_DELAY.at(chan) + event_phase);
+	double shift = (ecal_config->BLOCK_DELAY.empty() || !ecal_config->CLOCK_SHIFT) ? 0. : ECALClockShift(t + ecal_config->BLOCK_DELAY.at(chan) + event_phase);
 	t += gDRandom.SampleGaussian(tsigma) + shift;
       }
       
@@ -266,6 +269,14 @@ void ECALSmearer::SmearEvent(hddm_s::HDDM *record){
       double threshold = adc_en_scale*intOverPeak*en_scale_cor*gain*(adc_threshold - pedestal + pedestal_fluct);
       
       double baseline_shift = adc_threshold - pedestal;
+
+      // The readout records a pulse whose highest sample, pedestal included, reaches 107 whole counts; 107 itself is recorded for half of
+      // the pulses. The noise is the scatter between height and energy of real pulses near the threshold.
+      if (!ecal_config->BLOCK_MEV.empty()) {
+	const double recorded_peak = 107.0, noise = 1.7;
+	double fluct = (pedestal_sigma > 0) ? pedestal_fluct/pedestal_sigma*noise : 0.;   // no draw of its own: the other random numbers stay
+	threshold = 1.e-3*ecal_config->BLOCK_MEV.at(chan)*(recorded_peak - ecal_config->BLOCK_PEDESTAL.at(chan) - fluct);
+      }
       
       if(bad_block > 0) continue;       // Bad block
 

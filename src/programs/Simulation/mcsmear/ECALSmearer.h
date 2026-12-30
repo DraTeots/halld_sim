@@ -43,6 +43,7 @@ class ecal_config_t
 	vector<double> BLOCK_DELAY;      // cable and channel delay (ns)
 	vector<double> BLOCK_PEDESTAL;   // mean pedestal (ADC counts)
 	vector<double> BLOCK_MEV;        // energy per count of pulse height (MeV)
+	int CLOCK_SHIFT = 1;             // 1 = shift the hit time by its place in the 4 ns sample (needs BLOCK_DELAY)
   
 };
 
