@@ -1,6 +1,7 @@
 
 #include "ECALSmearer.h"
 #include "DANA/DEvent.h"
+#include <fstream>
 
 
 //-----------
@@ -125,6 +126,30 @@ ecal_config_t::ecal_config_t(const std::shared_ptr<const JEvent>& event, const D
 	    BAD_BLOCKS.push_back(ecal_bad_blocks_ch[ch]);
 	  }
 	}	
+
+	// Lines of the table: row*60+column, delay (ns), pedestal (counts), energy per count (MeV)
+	string block_table = "";
+	event->GetJApplication()->SetDefaultParameter("ECAL:MC_BLOCK_TABLE", block_table, "table of the crystal blocks of a real run");
+	if (block_table != "") {
+	  ifstream table(block_table.c_str());
+	  BLOCK_DELAY.assign(max_chan, 0.);
+	  BLOCK_PEDESTAL.assign(max_chan, 0.);
+	  BLOCK_MEV.assign(max_chan, 0.);
+	  int key, lines = 0;
+	  double delay, pedestal, mev;
+	  while (table >> key >> delay >> pedestal >> mev) {
+	    int ch = ecalGeom->channel(key/60, key%60);
+	    BLOCK_DELAY.at(ch) = delay;
+	    BLOCK_PEDESTAL.at(ch) = pedestal;
+	    BLOCK_MEV.at(ch) = mev;
+	    lines++;
+	  }
+	  if (lines != 1600) {
+	    jerr << "ECAL:MC_BLOCK_TABLE " << block_table << " holds " << lines << " blocks, expected 1600" << endl;
+	    exit(-1);
+	  }
+	  jout << "ECAL:MC_BLOCK_TABLE " << block_table << " read, " << lines << " blocks" << endl;
+	}
 	
 }
 
@@ -210,6 +235,14 @@ void ECALSmearer::SmearEvent(hddm_s::HDDM *record){
       double threshold = adc_en_scale*intOverPeak*en_scale_cor*gain*(adc_threshold - pedestal + pedestal_fluct);
       
       double baseline_shift = adc_threshold - pedestal;
+
+      // The readout records a pulse whose highest sample, pedestal included, reaches 107 whole counts; 107 itself is recorded for half of
+      // the pulses. The noise is the scatter between height and energy of real pulses near the threshold.
+      if (!ecal_config->BLOCK_MEV.empty()) {
+	const double recorded_peak = 107.0, noise = 1.7;
+	double fluct = (pedestal_sigma > 0) ? pedestal_fluct/pedestal_sigma*noise : 0.;   // no draw of its own: the other random numbers stay
+	threshold = 1.e-3*ecal_config->BLOCK_MEV.at(chan)*(recorded_peak - ecal_config->BLOCK_PEDESTAL.at(chan) - fluct);
+      }
       
       if(bad_block > 0) continue;       // Bad block
 
