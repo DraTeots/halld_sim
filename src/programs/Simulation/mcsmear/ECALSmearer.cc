@@ -138,8 +138,15 @@ ecal_config_t::ecal_config_t(const std::shared_ptr<const JEvent>& event, const D
 	  BLOCK_MEV.assign(max_chan, 0.);
 	  int key, lines = 0;
 	  double delay, pedestal, mev;
+	  vector<bool> seen(max_chan, false);
 	  while (table >> key >> delay >> pedestal >> mev) {
-	    int ch = ecalGeom->channel(key/60, key%60);
+	    // The lead glass surrounds 40 x 40 crystals; channel() does not check its arguments
+	    int ch = (key >= 0 && key/60 < 40 && key%60 < 40) ? ecalGeom->channel(key/60, key%60) : -1;
+	    if (ch < 0 || ch >= max_chan || seen[ch]) {
+	      jerr << "ECAL:MC_BLOCK_TABLE " << block_table << ": block " << key << (ch < 0 || ch >= max_chan ? " does not exist" : " is given twice") << endl;
+	      exit(-1);
+	    }
+	    seen[ch] = true;
 	    BLOCK_DELAY.at(ch) = delay;
 	    BLOCK_PEDESTAL.at(ch) = pedestal;
 	    BLOCK_MEV.at(ch) = mev;
@@ -154,6 +161,7 @@ ecal_config_t::ecal_config_t(const std::shared_ptr<const JEvent>& event, const D
 	// The table serves the clock shift and the readout threshold. This switch takes out the shift alone, for a reconstruction that corrects it in real data
 	event->GetJApplication()->SetDefaultParameter("ECAL:MC_CLOCK_SHIFT", CLOCK_SHIFT, "shift of the crystal hit time by its place in the 4 ns sample, 0 = off");
 	if (block_table != "") jout << "ECAL:MC_CLOCK_SHIFT " << CLOCK_SHIFT << endl;
+	else jout << "ECAL:MC_BLOCK_TABLE not given: no shift by the sampling clock, wider time spread, old readout threshold" << endl;
 	
 }
 
@@ -162,13 +170,15 @@ ecal_config_t::ecal_config_t(const std::shared_ptr<const JEvent>& event, const D
 //-----------
 // ECALPulseTimeSigma
 //-----------
-// Time spread (ns) of one crystal pulse by its height above pedestal in ADC counts, without the shift of the sampling clock (below).
-// Measured on real data of 2025-01 from pairs of blocks of one shower with that shift taken off; the last point from the largest block
-// of a shower. Straight lines in log-log between the points, constant above, at most 1.5 times the first point below.
-static double ECALPulseTimeSigma(double counts) {
+// Time spread (ns) of one crystal pulse by its height above pedestal in ADC counts, measured on real data of 2025-01 from pairs of blocks
+// of one shower. clock_apart: with the shift of the sampling clock (below) taken off, for use together with it; else with the shift inside.
+// Straight lines in log-log between the points, constant above, at most 1.5 times the first point below. 0.030 is a choice in 0.00 to 0.03.
+static double ECALPulseTimeSigma(double counts, bool clock_apart) {
   static const int n = 8;
   static const double x[n] = {14., 25., 44., 80., 141., 257., 455., 1100.};
-  static const double y[n] = {0.807, 0.529, 0.330, 0.235, 0.170, 0.110, 0.077, 0.030};
+  static const double y_apart[n] = {0.807, 0.529, 0.330, 0.235, 0.170, 0.110, 0.077, 0.030};
+  static const double y_inside[n] = {0.913, 0.611, 0.384, 0.280, 0.225, 0.180, 0.161, 0.160};
+  const double *y = clock_apart ? y_apart : y_inside;
   if (counts >= x[n-1]) return y[n-1];
   int i = 0;
   while (i < n-2 && counts > x[i+1]) i++;
@@ -195,7 +205,7 @@ static double ECALClockShift(double phase) {
 }
 
 // Random numbers of a generator of its own, so that every other smeared quantity keeps its random numbers; seeded from the state of
-// gDRandom at the start of the event, which is stored with the event.
+// gDRandom when the crystals are reached: it depends on the draws of the detectors smeared before them.
 static TRandom2 ECALEventRandom(UInt_t salt) {
   UInt_t a, b, c;
   gDRandom.GetSeeds(a, b, c);
@@ -248,9 +258,9 @@ void ECALSmearer::SmearEvent(hddm_s::HDDM *record){
 	if(sig_res > 0) 
 	  E *= (1. + gDRandom.SampleGaussian(sig_res));
 	
-	// Time spread by the height of the pulse, same conversion as for the threshold below
+	// Time spread by the height of the pulse (counts of the simulation's own scale, about 9% below those of real pulses)
 	double GeV_per_count = ecal_config->ADC_EN_SCALE*ecal_config->INT_OVER_PEAK*en_scale_cor*ecal_config->GAINS.at(chan);
-	double tsigma = (GeV_per_count > 0) ? ECALPulseTimeSigma(E/GeV_per_count) : ecal_config->ECAL_TSIGMA;
+	double tsigma = (GeV_per_count > 0) ? ECALPulseTimeSigma(E/GeV_per_count, !ecal_config->BLOCK_DELAY.empty()) : ecal_config->ECAL_TSIGMA;
 	double shift = (ecal_config->BLOCK_DELAY.empty() || !ecal_config->CLOCK_SHIFT) ? 0. : ECALClockShift(t + ecal_config->BLOCK_DELAY.at(chan) + event_phase);
 	t += gDRandom.SampleGaussian(tsigma) + shift;
       }
