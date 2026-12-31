@@ -16,6 +16,7 @@ class fcal_config_t
 	double FCAL_PHOT_STAT_COEF;
 	double FCAL_BLOCK_THRESHOLD;
 	double FCAL_TSIGMA;
+	int FCAL_STEP_AHEAD;     // FCAL:MC_STEP_AHEAD, 0 = off
 	vector<double> FCAL_PEDS; 
 	vector<double> FCAL_GAINS;
 	double FCAL_MC_ESCALE;

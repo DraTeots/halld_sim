@@ -1,4 +1,10 @@
 #include "FCALSmearer.h"
+#include "aa_sim2data.h"
+#include <TRandom2.h>
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+#include <map>
 
 //-----------
 // fcal_config_t  (constructor)
@@ -9,6 +15,9 @@ fcal_config_t::fcal_config_t(const std::shared_ptr<const JEvent>& event, const D
 	FCAL_PHOT_STAT_COEF     = 0.0; // 0.05;
 	FCAL_BLOCK_THRESHOLD    = 0.0; // 20.0*k_MeV;
 	FCAL_TSIGMA             = 0.0; // 400 ps 
+	FCAL_STEP_AHEAD         = 0;
+	event->GetJApplication()->SetDefaultParameter("FCAL:MC_STEP_AHEAD", FCAL_STEP_AHEAD, "early pulse ahead of large lead glass pulses, 0 = off, 1 = energy kept by shower energy, 2 = energy kept by one factor");
+	std::cout << "early glass pulse " << (FCAL_STEP_AHEAD ? "on" : "off") << ", mode " << FCAL_STEP_AHEAD << std::endl;
 	FCAL_PED_RMS            = 0.0; // 3.0
 	FCAL_MC_ESCALE          = 0.0; // 1.54
 	FCAL_ADC_ASCALE         = 0.0; // 2.7E-4 
@@ -210,6 +219,61 @@ fcal_config_t::fcal_config_t(const std::shared_ptr<const JEvent>& event, const D
                   
 }
 	
+// Random numbers of the added pulses. A generator of its own, so that every other smeared quantity keeps its random numbers;
+// seeded from the state of gDRandom at the start of the event, which is stored with the event.
+static TRandom2 FCALExtraPulseRandom(UInt_t salt) {
+  UInt_t a, b, c;
+  gDRandom.GetSeeds(a, b, c);
+  return TRandom2((a ^ (b*2654435761u) ^ (c*40503u) ^ salt) | 1u);
+}
+
+//-----------
+// FCALStepAhead
+//-----------
+// A small step ahead of a large pulse is recorded as a pulse of its own. Share, time before the pulse (ns) and fraction of its
+// energy (16, 50, 84% points) by the energy of the pulse, measured on real data of 2025-01. Returns false when there is no step.
+static bool FCALStepAhead(double E, TRandom2 &rnd, double &dt, double &fraction) {
+  static const int n = 5;
+  static const double Emin[n] = {0.2, 0.3, 0.6, 1., 2.};
+  static const double share[n] = {0.190, 0.249, 0.127, 0.011, 0.};
+  static const double time[n][3] = {{-9.3, -8.5, -7.7}, {-10.3, -9.4, -8.5}, {-11.1, -10.2, -9.4}, {-11.4, -10.6, -9.5}, {0., 0., 0.}};
+  static const double frac[n][3] = {{0.099, 0.122, 0.152}, {0.065, 0.096, 0.121}, {0.041, 0.052, 0.075}, {0.032, 0.042, 0.056}, {0., 0., 0.}};
+  int i = n - 1;
+  while (i >= 0 && E < Emin[i]) i--;
+  if (i < 0 || rnd.Rndm() >= share[i]) return false;
+  double u = rnd.Gaus(), v = rnd.Gaus();
+  dt = time[i][1] + u*(u < 0 ? time[i][1] - time[i][0] : time[i][2] - time[i][1]);
+  fraction = frac[i][1] + v*(v < 0 ? frac[i][1] - frac[i][0] : frac[i][2] - frac[i][1]);
+  return fraction > 0;
+}
+
+//-----------
+// FCALStepScale
+//-----------
+// The gains and the energy curve of the real blocks were set with the early pulse inside the shower, so pulse and early pulse
+// together must keep the shower energy. Energy that the early pulses add to a shower, by shower energy, from simulation with and
+// without them (wave 2, idea 02): 1.37, 0.71, 0.36, 0.27% at 0.72, 1.42, 2.8, 5.6 GeV. Shower energy = largest 5x5 sum around the block.
+static double FCALStepScale(const std::map<long, double> &e, long key) {
+  static const int n = 4;
+  static const double x[n] = {0.72, 1.42, 2.8, 5.6}, g[n] = {0.0137, 0.0071, 0.0036, 0.0027};
+  long r = key/1000, c = key%1000; double S = 0;
+  for (long a = -2; a <= 2; a++) for (long b = -2; b <= 2; b++) {
+    if (r+a < 0 || c+b < 0 || !e.count((r+a)*1000 + c+b)) continue;
+    double s = 0;
+    for (long d = -2; d <= 2; d++) for (long f = -2; f <= 2; f++) {
+      if (r+a+d < 0 || c+b+f < 0) continue;
+      std::map<long, double>::const_iterator it = e.find((r+a+d)*1000 + c+b+f);
+      if (it != e.end()) s += it->second;
+    }
+    S = std::max(S, s);
+  }
+  if (S <= x[0]) return 1./(1. + g[0]);
+  if (S >= x[n-1]) return 1./(1. + g[n-1]);
+  int i = 0;
+  while (S > x[i+1]) i++;
+  return 1./(1. + g[i] + (g[i+1] - g[i])*log(S/x[i])/log(x[i+1]/x[i]));
+}
+
 //-----------
 // SmearEvent
 //-----------
@@ -232,6 +296,26 @@ void FCALSmearer::SmearEvent(hddm_s::HDDM *record)
 
    hddm_s::FcalBlockList blocks = record->getFcalBlocks();
    hddm_s::FcalBlockList::iterator iter;
+   // All-AI AA-D-207: factor per block from the simulated energies of the event (lead glass only, not the insert)
+   std::map<long, double> aaFactor, aaE;
+   const bool step_on = fcal_config->FCAL_STEP_AHEAD != 0;
+   TRandom2 extra = FCALExtraPulseRandom(0x5E72u);
+   if (aa_s2d::on() || step_on) {
+      for (iter = blocks.begin(); iter != blocks.end(); ++iter) {
+         int row = iter->getRow(), column = iter->getColumn();
+         if (!fcalGeom->isBlockActive(row, column) || !(row < DFCALGeometry::kBlocksTall && column < DFCALGeometry::kBlocksWide)) continue;
+         hddm_s::FcalTruthHitList thits = iter->getFcalTruthHits();
+         for (hddm_s::FcalTruthHitList::iterator titer = thits.begin(); titer != thits.end(); ++titer) {
+            double E = titer->getE();
+            if (fcal_config->FCAL_ADD_LIGHTGUIDE_HITS) {
+               hddm_s::FcalTruthLightGuideList lghits = titer->getFcalTruthLightGuides();
+               for (hddm_s::FcalTruthLightGuideList::iterator lgiter = lghits.begin(); lgiter != lghits.end(); lgiter++) E += lgiter->getDE() * fcal_config->FCAL_LIGHTGUIDE_SCALE_FACTOR;
+            }
+            aaE[row * 1000L + column] += E * fcal_config->FCAL_MC_ESCALE;
+         }
+      }
+      if (aa_s2d::on()) aa_s2d::factors(aaE, aa_s2d::fcal(), aaFactor);
+   }
    for (iter = blocks.begin(); iter != blocks.end(); ++iter) {
       iter->deleteFcalHits();
       hddm_s::FcalTruthHitList thits = iter->getFcalTruthHits();
@@ -282,6 +366,7 @@ void FCALSmearer::SmearEvent(hddm_s::HDDM *record)
 	   }
 	   // Apply constant scale factor to MC energy. 06/22/2016 A. Subedi
 	   E *= fcal_config->FCAL_MC_ESCALE;
+	   if (aa_s2d::on()) { std::map<long, double>::iterator aaIt = aaFactor.find(row * 1000L + column); if (aaIt != aaFactor.end()) E *= aaIt->second; }
 	   adcCounts += E/(FCAL_gain*integral_peak*MeV_FADC);
 	 }
 	 else { // deal with insert
@@ -309,6 +394,18 @@ void FCALSmearer::SmearEvent(hddm_s::HDDM *record)
 	   E *= (1.0 + gDRandom.SampleGaussian(sigma));
 	 }
 	 	 
+	 if (aa_s2d::on() && row < DFCALGeometry::kBlocksTall && column < DFCALGeometry::kBlocksWide) t += aa_s2d::tshift(aa_s2d::fcal(), E);
+	 if (step_on && config->SMEAR_HITS && row < DFCALGeometry::kBlocksTall && column < DFCALGeometry::kBlocksWide) {
+	   // 1: scale by the shower energy, for the energy tables as they are. 2: one number, the form in which the tables of
+	   // idea w3-07 were set again (run w2-05).
+	   E *= fcal_config->FCAL_STEP_AHEAD == 2 ? 1/1.0065 : FCALStepScale(aaE, row * 1000L + column);
+	   double dt_step, f_step;
+	   if (FCALStepAhead(E, extra, dt_step, f_step)) {
+	     hddm_s::FcalHitList step = iter->addFcalHits();
+	     step().setE(E*f_step);
+	     step().setT(t + dt_step);
+	   }
+	 }
 	 if (E > Erange)
 	   E = Erange;
          
