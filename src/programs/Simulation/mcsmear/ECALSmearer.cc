@@ -162,6 +162,28 @@ ecal_config_t::ecal_config_t(const std::shared_ptr<const JEvent>& event, const D
 	event->GetJApplication()->SetDefaultParameter("ECAL:MC_CLOCK_SHIFT", CLOCK_SHIFT, "shift of the crystal hit time by its place in the 4 ns sample, 0 = off");
 	if (block_table != "") jout << "ECAL:MC_CLOCK_SHIFT " << CLOCK_SHIFT << endl;
 	else jout << "ECAL:MC_BLOCK_TABLE not given: no shift by the sampling clock, wider time spread, old readout threshold" << endl;
+
+	// Lines of the table: row*60+column, delay (ns) of the second pulse. Blocks that are not in the table have none.
+	string echo_table = "";
+	event->GetJApplication()->SetDefaultParameter("ECAL:MC_ECHO_TABLE", echo_table, "delay of the second pulse of the outer crystals");
+	if (echo_table != "") {
+	  if (BLOCK_MEV.empty()) { jerr << "ECAL:MC_ECHO_TABLE needs ECAL:MC_BLOCK_TABLE" << endl; exit(-1); }
+	  ifstream table(echo_table.c_str());
+	  ECHO_DELAY.assign(max_chan, 0.);
+	  int key, lines = 0;
+	  double delay;
+	  while (table >> key >> delay) {
+	    int ch = (key >= 0 && key/60 < 40 && key%60 < 40) ? ecalGeom->channel(key/60, key%60) : -1;
+	    if (ch < 0 || ch >= max_chan || ECHO_DELAY[ch] != 0. || !(delay > 100. && delay < 300.)) {
+	      jerr << "ECAL:MC_ECHO_TABLE " << echo_table << ": block " << key << " does not exist, is given twice or has a wrong delay" << endl;
+	      exit(-1);
+	    }
+	    ECHO_DELAY.at(ch) = delay;
+	    lines++;
+	  }
+	  if (lines != 1200) { jerr << "ECAL:MC_ECHO_TABLE " << echo_table << " holds " << lines << " blocks, expected 1200" << endl; exit(-1); }
+	  jout << "ECAL:MC_ECHO_TABLE " << echo_table << " read, " << lines << " blocks" << endl;
+	}
 	
 }
 
@@ -213,12 +235,33 @@ static TRandom2 ECALEventRandom(UInt_t salt) {
 }
 
 //-----------
+// ECALEcho
+//-----------
+// A large pulse in the outer crystals comes back about 182 ns later with 2.3% of its energy. Share of pulses with a RECORDED second pulse
+// by the energy of the first, measured on real data of 2025-01: the readout threshold is already in it, so the energy is drawn until it
+// passes the threshold of the block, and no second decision is taken. Returns the energy, 0 for no second pulse.
+static double ECALEcho(double E, double threshold, TRandom2 &rnd) {
+  static const int n = 6;
+  static const double Emin[n] = {0.6, 1., 1.5, 2., 3., 5.};
+  static const double share[n] = {0.17, 0.82, 0.95, 0.68, 0.61, 0.52};
+  int i = n - 1;
+  while (i >= 0 && E < Emin[i]) i--;
+  if (i < 0 || rnd.Rndm() >= share[i]) return 0.;
+  for (int k = 0; k < 1000; k++) {
+    double e = E*rnd.Gaus(0.0227, 0.0045);
+    if (e > threshold) return e;
+  }
+  return threshold;
+}
+
+//-----------
 // SmearEvent
 //-----------
 void ECALSmearer::SmearEvent(hddm_s::HDDM *record){
 
   // Place of the event in the 4 ns clock: even, one number for all blocks
   double event_phase = 4.*ECALEventRandom(0xC10Cu).Rndm();
+  TRandom2 echo_random = ECALEventRandom(0xEC47u);
 
   hddm_s::EcalBlockList blocks = record->getEcalBlocks();   
   hddm_s::EcalBlockList::iterator iter;
@@ -295,6 +338,14 @@ void ECALSmearer::SmearEvent(hddm_s::HDDM *record){
 	hddm_s::EcalHitList hits = iter->addEcalHits();
 	hits().setE(E);
 	hits().setT(t);
+	if (config->SMEAR_HITS && !ecal_config->ECHO_DELAY.empty() && ecal_config->ECHO_DELAY.at(chan) > 0.) {
+	  double e_echo = ECALEcho(E, threshold, echo_random);
+	  if (e_echo > 0.) {
+	    hddm_s::EcalHitList echo = iter->addEcalHits();
+	    echo().setE(e_echo);
+	    echo().setT(t + echo_random.Gaus(ecal_config->ECHO_DELAY.at(chan), 1.));
+	  }
+	}
 	
       }
     }
