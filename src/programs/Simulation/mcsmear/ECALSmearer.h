@@ -43,6 +43,7 @@ class ecal_config_t
 	vector<double> BLOCK_DELAY;      // cable and channel delay (ns)
 	vector<double> BLOCK_PEDESTAL;   // mean pedestal (ADC counts)
 	vector<double> BLOCK_MEV;        // energy per count of pulse height (MeV)
+	vector<double> ECHO_DELAY;       // delay of the second pulse (ns), 0 = the block has none; empty without ECAL:MC_ECHO_TABLE
 	int CLOCK_SHIFT = 1;             // 1 = shift the hit time by its place in the 4 ns sample (needs BLOCK_DELAY)
   
 };
