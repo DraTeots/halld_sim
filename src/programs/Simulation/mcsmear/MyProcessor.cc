@@ -11,6 +11,7 @@
 #include <memory>
 #include <atomic>
 #include <mutex>
+#include <TRandom2.h>
 #include <JANA/Geometry/JGeometryManager.h>
 
 
@@ -44,6 +45,8 @@ static pthread_t input_file_mutex_last_owner;
 // Random-trigger merge: events with fewer tagger hits than this were
 // recorded with the beam off and are skipped, never merged (0 = merge all)
 static int MERGE_MIN_TAGGER_HITS(5);
+static double SLOT_LATE(0.), SLOT_EARLY(0.);
+static std::atomic<long> Nslot_late(0), Nslot_early(0);
 static std::atomic<long> Nmerge_read(0);
 static std::atomic<long> Nmerge_skipped(0);
 
@@ -146,6 +149,13 @@ void MyProcessor::Init(void)
    app->SetDefaultParameter("MERGE:MIN_TAGGER_HITS", MERGE_MIN_TAGGER_HITS,
                             "skip random-trigger events with fewer tagger hits than this (beam off; default 5); 0 = merge all");
    jout << "MERGE_MIN_TAGGER_HITS = " << MERGE_MIN_TAGGER_HITS << endl;
+   app->SetDefaultParameter("BEAM:MC_SLOT_LATE", SLOT_LATE, "share of events whose electron came two 1497 MHz slots (1.336 ns) after the beam bunch");
+   app->SetDefaultParameter("BEAM:MC_SLOT_EARLY", SLOT_EARLY, "share of events whose electron came two 1497 MHz slots (1.336 ns) before the beam bunch");
+   if (SLOT_LATE < 0. || SLOT_EARLY < 0. || SLOT_LATE + SLOT_EARLY > 1.) {
+      jerr << "BEAM:MC_SLOT_LATE, BEAM:MC_SLOT_EARLY: wrong shares" << endl;
+      exit(-1);
+   }
+   jout << "BEAM:MC_SLOT_LATE = " << SLOT_LATE << " BEAM:MC_SLOT_EARLY = " << SLOT_EARLY << endl;
 
    // enable on-the-fly bzip2 compression on output stream
    if (HDDM_USE_COMPRESSION == 0) {
@@ -581,6 +591,27 @@ void MyProcessor::Process(const std::shared_ptr<const JEvent>& event)
       }
    }
    
+   // Electrons in another 1497 MHz slot of the accelerator: the whole event, its tagged electron included, comes 1.336 ns after (before) the
+   // beam bunch that the RF signal gives. Everything else in the event keeps its time, so the RF time moves the other way. The random number
+   // is of a generator of its own: every smeared quantity keeps its random numbers.
+   double rf_shift = 0.;
+   if (SLOT_LATE + SLOT_EARLY > 0.) {
+      UInt_t a, b, c;
+      gDRandom.GetSeeds(a, b, c);
+      double u = TRandom2((a ^ (b*2654435761u) ^ (c*40503u) ^ 0x5107u) | 1u).Rndm();
+      if (u < SLOT_LATE) rf_shift = -1.336;
+      else if (u < SLOT_LATE + SLOT_EARLY) rf_shift = 1.336;
+      if (rf_shift != 0.) {
+         hddm_s::RFtimeList rfs = record->getRFtimes();
+         if (rfs.size() != 1) {
+            jerr << "BEAM:MC_SLOT_LATE: event without its one RF time" << endl;
+            exit(-1);
+         }
+         rfs(0).setTsync(rfs(0).getTsync() + rf_shift);
+         if (rf_shift < 0.) Nslot_late++; else Nslot_early++;
+      }
+   }
+
    // Smear values
    smearer->SmearEvent(record);
 
@@ -623,12 +654,12 @@ void MyProcessor::Process(const std::shared_ptr<const JEvent>& event)
          if(config->MERGE_TAGGER_HITS == false) {
          	hddm_s_merger::set_tag_merging(false);
          }
-         hddm_s_merger::set_t_shift_ns(0);
+         hddm_s_merger::set_t_shift_ns(rf_shift);   // laid-on hits keep their place against the RF time
          hddm_s::RFsubsystemList RFtimes = record2->getRFsubsystems();
          hddm_s::RFsubsystemList::iterator RFiter;
          for (RFiter = RFtimes.begin(); RFiter != RFtimes.end(); ++RFiter)
             if (RFiter->getJtag() == "TAGH")
-               hddm_s_merger::set_t_shift_ns(-RFiter->getTsync());
+               hddm_s_merger::set_t_shift_ns(-RFiter->getTsync() + rf_shift);
          long nonfinite0 = hddm_s_merger::get_nonfinite_times_this_thread();
          *record += *record2;
          if (hddm_s_merger::get_nonfinite_times_this_thread() != nonfinite0) {
@@ -673,6 +704,8 @@ void MyProcessor::Finish(void)
    }
    cout << " " << Nevents_written.load() << " event written to " << OUTFILENAME
         << endl;
+   if (SLOT_LATE + SLOT_EARLY > 0.)
+      cout << " beam slots: " << Nslot_late.load() << " events late, " << Nslot_early.load() << " events early" << endl;
    if (files2merge.size() > 0)
       cout << " random-trigger merge: " << Nmerge_read << " events read, "
            << Nmerge_skipped << " skipped with fewer than "
