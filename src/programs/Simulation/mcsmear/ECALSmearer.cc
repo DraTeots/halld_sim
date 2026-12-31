@@ -258,8 +258,8 @@ void ECALSmearer::SmearEvent(hddm_s::HDDM *record){
 	if(sig_res > 0) 
 	  E *= (1. + gDRandom.SampleGaussian(sig_res));
 	
-	// Time spread by the height of the pulse (counts of the simulation's own scale, about 9% below those of real pulses)
-	double GeV_per_count = ecal_config->ADC_EN_SCALE*ecal_config->INT_OVER_PEAK*en_scale_cor*ecal_config->GAINS.at(chan);
+	// Time spread by the height of the pulse, in counts of the real block when the block table is given (as in the readout threshold below)
+	double GeV_per_count = !ecal_config->BLOCK_MEV.empty() ? 1.e-3*ecal_config->BLOCK_MEV.at(chan) : ecal_config->ADC_EN_SCALE*ecal_config->INT_OVER_PEAK*en_scale_cor*ecal_config->GAINS.at(chan);
 	double tsigma = (GeV_per_count > 0) ? ECALPulseTimeSigma(E/GeV_per_count, !ecal_config->BLOCK_DELAY.empty()) : ecal_config->ECAL_TSIGMA;
 	double shift = (ecal_config->BLOCK_DELAY.empty() || !ecal_config->CLOCK_SHIFT) ? 0. : ECALClockShift(t + ecal_config->BLOCK_DELAY.at(chan) + event_phase);
 	t += gDRandom.SampleGaussian(tsigma) + shift;
