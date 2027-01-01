@@ -158,6 +158,20 @@ ecal_config_t::ecal_config_t(const std::shared_ptr<const JEvent>& event, const D
 	  }
 	  jout << "ECAL:MC_BLOCK_TABLE " << block_table << " read, " << lines << " blocks" << endl;
 	}
+	// Pedestal and energy per count can come from constants in place of the table, which then gives the cable delays alone: pedestal and gain
+	// of the block from the database, 5.27 for integral over peak (median of real pulses of 2025-01; ECAL/mc_parms has 5.18)
+	int block_values = 1;
+	event->GetJApplication()->SetDefaultParameter("ECAL:MC_BLOCK_VALUES", block_values, "pedestal and energy per count of the crystal blocks: 1 = from ECAL:MC_BLOCK_TABLE, 0 = from constants");
+	if (block_values != 0 && block_values != 1) { jerr << "ECAL:MC_BLOCK_VALUES must be 0 or 1" << endl; exit(-1); }
+	if (block_values == 0) {
+	  if (block_table == "") { jerr << "ECAL:MC_BLOCK_VALUES=0 needs ECAL:MC_BLOCK_TABLE for the cable delays" << endl; exit(-1); }
+	  for (int ch = 0; ch < max_chan; ch++) {
+	    BLOCK_PEDESTAL.at(ch) = PEDESTALS.at(ch);
+	    BLOCK_MEV.at(ch) = 1.e3*ADC_EN_SCALE*5.27*GAINS.at(ch);
+	  }
+	}
+	if (block_table != "") jout << "ECAL:MC_BLOCK_VALUES " << block_values << ", first block: pedestal " << BLOCK_PEDESTAL.at(0) << ", MeV per count " << BLOCK_MEV.at(0) << endl;
+
 	// The table serves the clock shift and the readout threshold. This switch takes out the shift alone, for a reconstruction that corrects it in real data
 	event->GetJApplication()->SetDefaultParameter("ECAL:MC_CLOCK_SHIFT", CLOCK_SHIFT, "shift of the crystal hit time by its place in the 4 ns sample, 0 = off");
 	if (block_table != "") jout << "ECAL:MC_CLOCK_SHIFT " << CLOCK_SHIFT << endl;
