@@ -184,6 +184,37 @@ ecal_config_t::ecal_config_t(const std::shared_ptr<const JEvent>& event, const D
 	  if (lines != 1200) { jerr << "ECAL:MC_ECHO_TABLE " << echo_table << " holds " << lines << " blocks, expected 1200" << endl; exit(-1); }
 	  jout << "ECAL:MC_ECHO_TABLE " << echo_table << " read, " << lines << " blocks" << endl;
 	}
+
+	// The reconstruction of real data subtracts a fixed pedestal from the pulse integral. The real pedestal of a block differs from it, which
+	// adds the same energy to every hit of the block; the gain of the block was set with that energy in it and takes part of it out again.
+	// Lines of the table: row*60+column, energy added to a hit (MeV), factor on the sum
+	string pedestal_table = "";
+	event->GetJApplication()->SetDefaultParameter("ECAL:MC_PEDESTAL_TABLE", pedestal_table, "energy left in the crystal hits by the pedestal of a real run");
+	if (pedestal_table != "") {
+	  ifstream table(pedestal_table.c_str());
+	  BLOCK_ADD.assign(max_chan, 0.);
+	  BLOCK_FACTOR.assign(max_chan, 0.);
+	  int key, lines = 0;
+	  double add, factor;
+	  while (table >> key >> add >> factor) {
+	    int ch = (key >= 0 && key/60 < 40 && key%60 < 40) ? ecalGeom->channel(key/60, key%60) : -1;
+	    if (ch < 0 || ch >= max_chan || BLOCK_FACTOR[ch] != 0. || !(factor > 0.5 && factor < 2.) || !(fabs(add) < 100.)) {
+	      jerr << "ECAL:MC_PEDESTAL_TABLE " << pedestal_table << ": block " << key << " does not exist, is given twice or has a wrong value" << endl;
+	      exit(-1);
+	    }
+	    BLOCK_ADD.at(ch) = 1.e-3*add;
+	    BLOCK_FACTOR.at(ch) = factor;
+	    lines++;
+	  }
+	  if (lines != 1600) {
+	    jerr << "ECAL:MC_PEDESTAL_TABLE " << pedestal_table << " holds " << lines << " blocks, expected 1600" << endl;
+	    exit(-1);
+	  }
+	  jout << "ECAL:MC_PEDESTAL_TABLE " << pedestal_table << " read, " << lines << " blocks" << endl;
+	}
+	// This switch takes out the pedestal energy alone. The readout threshold keeps the real pedestals of ECAL:MC_BLOCK_TABLE
+	event->GetJApplication()->SetDefaultParameter("ECAL:MC_PEDESTAL_SHIFT", PEDESTAL_SHIFT, "energy left in the crystal hits by the pedestals of ECAL:MC_PEDESTAL_TABLE, 0 = off");
+	if (pedestal_table != "") jout << "ECAL:MC_PEDESTAL_SHIFT " << PEDESTAL_SHIFT << endl;
 	
 }
 
@@ -336,13 +367,14 @@ void ECALSmearer::SmearEvent(hddm_s::HDDM *record){
       // Check the energy threshold. Do not produce hits if the baseline is above the threshold. 
       if ((E > threshold) && (baseline_shift > 0)) {    // Check block threshold and baseline
 	hddm_s::EcalHitList hits = iter->addEcalHits();
-	hits().setE(E);
+	// After the readout decision: the pedestal is in the recorded integral, the threshold acts on the pulse itself
+	hits().setE(ecal_config->RecordedEnergy(E, chan));
 	hits().setT(t);
 	if (config->SMEAR_HITS && !ecal_config->ECHO_DELAY.empty() && ecal_config->ECHO_DELAY.at(chan) > 0.) {
 	  double e_echo = ECALEcho(E, threshold, echo_random);
 	  if (e_echo > 0.) {
 	    hddm_s::EcalHitList echo = iter->addEcalHits();
-	    echo().setE(e_echo);
+	    echo().setE(ecal_config->RecordedEnergy(e_echo, chan));
 	    echo().setT(t + echo_random.Gaus(ecal_config->ECHO_DELAY.at(chan), 1.));
 	  }
 	}

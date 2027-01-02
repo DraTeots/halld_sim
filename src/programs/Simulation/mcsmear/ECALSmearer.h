@@ -3,6 +3,7 @@
 #ifndef _ECALSMEARER_H_
 #define _ECALSMEARER_H_
 
+#include <algorithm>
 #include "Smearer.h"
 
 #include <ECAL/DECALGeometry.h>
@@ -44,7 +45,15 @@ class ecal_config_t
 	vector<double> BLOCK_PEDESTAL;   // mean pedestal (ADC counts)
 	vector<double> BLOCK_MEV;        // energy per count of pulse height (MeV)
 	vector<double> ECHO_DELAY;       // delay of the second pulse (ns), 0 = the block has none; empty without ECAL:MC_ECHO_TABLE
+	vector<double> BLOCK_ADD;        // energy added to every recorded hit (GeV); empty without ECAL:MC_PEDESTAL_TABLE
+	vector<double> BLOCK_FACTOR;     // factor on the energy after it
 	int CLOCK_SHIFT = 1;             // 1 = shift the hit time by its place in the 4 ns sample (needs BLOCK_DELAY)
+	int PEDESTAL_SHIFT = 1;          // 1 = leave the pedestal of the real block in the hit energy (needs BLOCK_ADD), 0 = off
+	// energy of a recorded pulse: with the pedestal the reconstruction does not subtract and the gain that was set with it
+	double RecordedEnergy(double E, int chan) const {
+	  if (BLOCK_FACTOR.empty() || !PEDESTAL_SHIFT) return E;
+	  return std::max((E + BLOCK_ADD.at(chan))*BLOCK_FACTOR.at(chan), 1.e-4);
+	}
   
 };
 
